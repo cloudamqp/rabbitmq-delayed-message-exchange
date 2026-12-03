@@ -2,9 +2,11 @@
 # Cloud environment setup script for rabbitmq-delayed-message-exchange.
 # Runs as root on a fresh Ubuntu 24.04 VM. Installs Erlang/OTP and Elixir from
 # builds.hex.pm (the same source as erlef/setup-beam) and shallow-clones
-# rabbitmq-server for both broker tags. The per-session hook
-# (.claude/hooks/session-start.sh) fetches deps and links the plugin.
+# rabbitmq-server for both broker tags, then runs the SessionStart hook once
+# to build deps for the checked-out branch. Each session runs the hook again,
+# which mounts the plugin in place and skips work already done.
 set -euo pipefail
+export LANG=C.UTF-8
 
 OTP_VSN=27.3.4.9
 OTP_SHA256=a9864f486e575e5e1c8e507641168bc31dbb43d7cfa8e124d5e8b67a6f6248d2
@@ -15,13 +17,13 @@ RMQ_TAGS="v4.3.3 v4.2.6"
 OTP_DIR=/opt/otp/$OTP_VSN
 ELIXIR_DIR=/opt/elixir/$ELIXIR_VSN
 TMP=$(mktemp -d)
+trap 'rm -rf "$TMP"' EXIT
 
 # erlang.mk builds the rabbitmqctl escript with 7z.
 if ! command -v 7z >/dev/null; then
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq 7zip >/dev/null
 fi
-trap 'rm -rf "$TMP"' EXIT
 
 if [ ! -x "$OTP_DIR/bin/erl" ]; then
   curl -fsSL -o "$TMP/otp.tar.gz" "https://builds.hex.pm/builds/otp/ubuntu-24.04/OTP-$OTP_VSN.tar.gz"
@@ -50,3 +52,10 @@ for tag in $RMQ_TAGS; do
     git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" https://github.com/rabbitmq/rabbitmq-server "$dir"
   fi
 done
+
+# Prebuild deps for the checked-out branch, so the cached image has them. The
+# setup script starts in the directory holding the repository checkouts.
+repo=rabbitmq-delayed-message-exchange
+if [ -x "$repo/.claude/hooks/session-start.sh" ]; then
+  (cd "$repo" && CLAUDE_CODE_REMOTE=true .claude/hooks/session-start.sh)
+fi
