@@ -40,6 +40,7 @@ groups() ->
                           journal_compaction_is_scheduled,
                           journal_compaction_interval_seconds_is_refreshed,
                           journal_compaction_on_live_store,
+                          code_change_arms_compaction_timer,
                           disable_cleanup,
                           disable_resets_counters]},
       {mnesia_to_khepri, [], [mnesia_to_khepri_migration]},
@@ -352,6 +353,31 @@ journal_compaction_interval_seconds_is_refreshed(Config) ->
     end,
     ?assert(compaction_timer_remaining(Config) > 60_000),
     ok.
+
+%% A hot upgrade from a version without journal compaction hands
+%% code_change/3 a state without the compaction timer, which has to be
+%% added and armed.
+code_change_arms_compaction_timer(Config) ->
+    ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, ?MODULE, downgrade_and_change_code, []),
+    ?assert(compaction_timer_remaining(Config) =< 600_000),
+    ok.
+
+downgrade_and_change_code() ->
+    Name = rabbit_delayed_message,
+    ok = sys:suspend(Name),
+    try
+        _ = sys:replace_state(
+              Name,
+              fun({state, Timer, TRef, StatsState}) ->
+                      _ = erlang:cancel_timer(TRef),
+                      {state, Timer, StatsState}
+              end),
+        ok = sys:change_code(Name, Name, old_vsn, [])
+    after
+        ok = sys:resume(Name)
+    end.
 
 %% A run has to reach the live store, whatever it then finds to reclaim.
 journal_compaction_on_live_store(Config) ->

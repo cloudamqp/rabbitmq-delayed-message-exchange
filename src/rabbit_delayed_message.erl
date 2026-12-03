@@ -148,7 +148,14 @@ terminate(_, _) ->
         false -> disable_plugin() %% plugin disable — tear down
     end.
 
-code_change(_, State, _) -> {ok, State}.
+%% States from before journal compaction was scheduled lack the
+%% compaction timer, so it is added and armed on upgrade.
+code_change(_, {state, Timer, StatsState}, _) ->
+    {ok, #state{timer = Timer,
+                compaction_timer = schedule_compaction(),
+                stats_state = StatsState}};
+code_change(_, State, _) ->
+    {ok, State}.
 
 %%--------------------------------------------------------------------
 get_many(Key) ->
