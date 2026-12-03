@@ -54,6 +54,10 @@
          singlefile_compactionpercentage,
          maxrunlength_compactionpercentage]).
 
+%% Leveled defaults to info, which logs a report on every journal roll,
+%% compaction run and ledger merge. Warnings and errors are kept.
+-define(DEFAULT_LOG_LEVEL, warning).
+
 start_opts(Path) ->
     ExtractFun = fun(?DELAYED_MSG_TAG, _Size, delete) ->
                          {{0, 0, undefined}, []};
@@ -80,7 +84,8 @@ start_opts(Path) ->
     [{root_path, Path},
      {compression_method, none},
      {reload_strategy, [{?DELAYED_MSG_TAG, recovr}]},
-     {override_functions, [{extract_metadata, ExtractFun}]}
+     {override_functions, [{extract_metadata, ExtractFun}]},
+     {log_level, application:get_env(?APP, leveled_log_level, ?DEFAULT_LOG_LEVEL)}
      | tunable_bookie_opts()].
 
 %% Options left unset are left out of the proplist entirely so that
