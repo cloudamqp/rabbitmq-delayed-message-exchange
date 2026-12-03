@@ -25,9 +25,9 @@ TEST_DEPS = ct_helper rabbitmq_ct_helpers rabbitmq_ct_client_helpers amqp_client
 dep_ct_helper = git https://github.com/extend/ct_helper.git master
 dep_eflame    = git https://github.com/slfritchie/eflame.git master
 
-# Only the integration suite runs under `make ct` / `make tests`.
-# The benchmark suite is excluded here and invoked via `make benchmarks`.
-CT_SUITES = plugin
+# The benchmark suite is excluded from `make ct` / `make tests` and
+# invoked via `make benchmarks`.
+CT_SUITES = plugin config_schema
 
 BENCH_LOGS_DIR  ?= $(CURDIR)/logs/benchmarks
 FLAMEGRAPH_DIR  ?= $(CURDIR)/flamegraphs
