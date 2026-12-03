@@ -11,6 +11,7 @@
 
 -include_lib("eunit/include/eunit.hrl").
 -include_lib("amqp_client/include/amqp_client.hrl").
+-include_lib("rabbitmq_ct_helpers/include/rabbit_assert.hrl").
 
 all() ->
     [
@@ -33,7 +34,12 @@ groups() ->
                                 node_restart_before_delay_expires,
                                 node_restart_after_delay_expires,
                                 no_message_for_index,
-                                string_delay_header
+                                string_delay_header,
+                                block_and_unblock,
+                                block_survives_restart,
+                                block_survives_server_crash,
+                                block_file_is_outside_data_dir,
+                                block_file_created_while_node_is_down
                                ]},
      {fine_stats, [], [
                        e2e_nodelay,
@@ -83,6 +89,17 @@ init_per_testcase(Testcase, Config) ->
     reset_publish_out_stats(Config),
     rabbit_ct_helpers:testcase_started(Config1, Testcase).
 
+end_per_testcase(Testcase, Config)
+  when Testcase =:= block_and_unblock;
+       Testcase =:= block_survives_restart;
+       Testcase =:= block_survives_server_crash;
+       Testcase =:= block_file_is_outside_data_dir;
+       Testcase =:= block_file_created_while_node_is_down ->
+    %% Never leave routing blocked behind for the next test cases.
+    NodeCount = length(rabbit_ct_broker_helpers:get_node_configs(Config,
+                                                                 nodename)),
+    _ = [catch unblock(Config, Node) || Node <- lists:seq(0, NodeCount - 1)],
+    rabbit_ct_helpers:testcase_finished(Config, Testcase);
 end_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_finished(Config, Testcase).
 
@@ -376,6 +393,180 @@ string_delay_header(Config) ->
     ?assertEqual(Sorted, Result),
 
     ok.
+
+%% While routing is blocked, no delayed message of any exchange is routed when
+%% it expires; unblocking routes them all in delay order. Messages without a
+%% delay are routed as usual.
+block_and_unblock(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex1 = make_exchange_name(Config, "1"),
+    Q1 = make_queue_name(Config, "1"),
+    Ex2 = make_exchange_name(Config, "2"),
+    Q2 = make_queue_name(Config, "2"),
+
+    setup_fabric(Chan, make_exchange(Ex1, <<"direct">>), make_queue(Q1)),
+    setup_fabric(Chan, make_exchange(Ex2, <<"direct">>), make_queue(Q2)),
+
+    %% Published before the block, so the server has a timer running for
+    %% it when routing gets blocked.
+    publish_messages(Chan, Ex1, [1000]),
+    ?awaitMatch(1, messages_delayed(Config, <<"/">>, Ex1), 3000),
+
+    ?assertNot(is_blocked(Config, 0)),
+    ok = block(Config, 0),
+    ?assert(is_blocked(Config, 0)),
+    %% Blocking again is a no-op.
+    ok = block(Config, 0),
+
+    publish_messages(Chan, Ex1, [300, 100]),
+    publish_messages(Chan, Ex2, [200]),
+    ?awaitMatch(3, messages_delayed(Config, <<"/">>, Ex1), 3000),
+    ?awaitMatch(1, messages_delayed(Config, <<"/">>, Ex2), 3000),
+
+    %% A message without a delay is not held back.
+    publish_messages(Chan, Ex2, [0]),
+    ?awaitMatch(1, queue_message_count(Chan, Q2), 3000),
+
+    timer:sleep(2000),
+    ?assertEqual(0, queue_message_count(Chan, Q1)),
+    ?assertEqual(1, queue_message_count(Chan, Q2)),
+    ?assertEqual(3, messages_delayed(Config, <<"/">>, Ex1)),
+    ?assertEqual(1, messages_delayed(Config, <<"/">>, Ex2)),
+
+    ok = unblock(Config, 0),
+    ?assertNot(is_blocked(Config, 0)),
+    %% Unblocking again is a no-op.
+    ok = unblock(Config, 0),
+
+    {ok, Result1} = consume(Chan, Q1, [100, 300, 1000]),
+    ?assertEqual([100, 300, 1000], Result1),
+    {ok, Result2} = consume(Chan, Q2, [0, 200]),
+    ?assertEqual([0, 200], Result2),
+    ?awaitMatch(0, messages_delayed(Config, <<"/">>, Ex1), 3000),
+    ?awaitMatch(0, messages_delayed(Config, <<"/">>, Ex2), 3000),
+
+    delete_exchange(Chan, Ex1),
+    delete_exchange(Chan, Ex2),
+    #'queue.delete_ok'{} = amqp_channel:call(Chan, #'queue.delete'{queue = Q1}),
+    #'queue.delete_ok'{} = amqp_channel:call(Chan, #'queue.delete'{queue = Q2}),
+    rabbit_ct_client_helpers:close_channel(Chan),
+    ok.
+
+%% The block is persisted: a node restarting while blocked comes back
+%% blocked, and keeps the messages that expired.
+block_survives_restart(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+
+    setup_fabric(Chan, make_durable_exchange(Ex, <<"direct">>),
+                 make_durable_queue(Q)),
+
+    ok = block(Config, 0),
+
+    Msgs = [400, 100, 300, 200],
+    amqp_channel:call(Chan, #'confirm.select'{}),
+    publish_messages(Chan, Ex, Msgs),
+    amqp_channel:wait_for_confirms_or_die(Chan),
+    timer:sleep(lists:max(Msgs) + 500),
+
+    rabbit_ct_broker_helpers:restart_node(Config, 0),
+    Chan2 = rabbit_ct_client_helpers:open_channel(Config),
+
+    ?assert(is_blocked(Config, 0)),
+    timer:sleep(1000),
+    ?assertEqual(0, queue_message_count(Chan2, Q)),
+    ?assertEqual(4, messages_delayed(Config, <<"/">>, Ex)),
+
+    ok = unblock(Config, 0),
+    {ok, Result} = consume(Chan2, Q, Msgs),
+    ?assertEqual(lists:sort(Msgs), Result),
+
+    delete_exchange(Chan2, Ex),
+    #'queue.delete_ok'{} = amqp_channel:call(Chan2, #'queue.delete'{queue = Q}),
+    rabbit_ct_client_helpers:close_channel(Chan2),
+    ok.
+
+%% The delayed message server restarted by its supervisor reads the block
+%% back from disk.
+block_survives_server_crash(Config) ->
+    ok = block(Config, 0),
+    Pid = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, whereis,
+                                       [rabbit_delayed_message]),
+    true = rabbit_ct_broker_helpers:rpc(Config, 0, erlang, exit,
+                                        [Pid, kill]),
+    ?awaitMatch(Pid1 when is_pid(Pid1) andalso Pid1 =/= Pid,
+                rabbit_ct_broker_helpers:rpc(Config, 0, erlang, whereis,
+                                             [rabbit_delayed_message]),
+                5000),
+    ?assert(is_blocked(Config, 0)),
+    ok = unblock(Config, 0),
+    ?assertNot(is_blocked(Config, 0)),
+    ok.
+
+%% The block is a marker file, present while blocked. On RabbitMQ 3.13 the
+%% Mnesia to Khepri migration deletes the content of the data directory, so
+%% the file must live outside of it.
+block_file_is_outside_data_dir(Config) ->
+    File = block_file(Config),
+    DataDir = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit, data_dir, []),
+    ?assertNot(lists:prefix(DataDir ++ "/", File)),
+
+    ?assertNot(filelib:is_regular(File)),
+    ok = block(Config, 0),
+    ?assert(filelib:is_regular(File)),
+    ok = unblock(Config, 0),
+    ?assertNot(filelib:is_regular(File)),
+    ok.
+
+%% An operator can block a node that is down by creating the marker file:
+%% the node starts blocked.
+block_file_created_while_node_is_down(Config) ->
+    File = block_file(Config),
+    rabbit_ct_broker_helpers:stop_node(Config, 0),
+    ok = filelib:ensure_dir(File),
+    ok = file:write_file(File, <<>>),
+    rabbit_ct_broker_helpers:start_node(Config, 0),
+    ?assert(is_blocked(Config, 0)),
+    ok = unblock(Config, 0),
+    ?assertNot(filelib:is_regular(File)),
+    ok.
+
+block(Config, Node) ->
+    rabbit_ct_broker_helpers:rpc(Config, Node, rabbit_delayed_message,
+                                 block_routing, []).
+
+unblock(Config, Node) ->
+    rabbit_ct_broker_helpers:rpc(Config, Node, rabbit_delayed_message,
+                                 unblock_routing, []).
+
+is_blocked(Config, Node) ->
+    rabbit_ct_broker_helpers:rpc(Config, Node, rabbit_delayed_message,
+                                 is_routing_blocked, []).
+
+%% The nodes run on the test host, so the test reads the marker file
+%% directly.
+block_file(Config) ->
+    DataDir = rabbit_ct_broker_helpers:rpc(Config, 0, rabbit, data_dir, []),
+    filename:join(DataDir ++ "-delayed-message-exchange", "routing_blocked").
+
+queue_message_count(Chan, Q) ->
+    #'queue.declare_ok'{message_count = N} =
+        amqp_channel:call(Chan, #'queue.declare'{queue = Q, passive = true}),
+    N.
+
+delete_exchange(Chan, Ex) ->
+    #'exchange.delete_ok'{} =
+        amqp_channel:call(Chan, #'exchange.delete'{exchange = Ex}).
+
+messages_delayed(Config, VHost, Ex) ->
+    Exchanges = rabbit_ct_broker_helpers:rpc(Config, 0,
+                                             rabbit_exchange, info_all, [VHost]),
+    XName = rabbit_misc:r(VHost, exchange, Ex),
+    [Exchange] = [X || X <- Exchanges, proplists:get_value(name, X) == XName],
+    proplists:get_value(messages_delayed, Exchange).
 
 setup_fabric(Chan, ExDeclare, QueueDeclare) ->
     setup_fabric(Chan, ExDeclare, QueueDeclare, <<>>).
