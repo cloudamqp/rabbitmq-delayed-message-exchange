@@ -42,6 +42,7 @@ groups() ->
                           journal_compaction_interval_seconds_is_refreshed,
                           journal_compaction_on_live_store,
                           code_change_arms_compaction_timer,
+                          code_change_adds_routing_block,
                           disable_cleanup,
                           disable_resets_counters]},
       {mnesia_to_khepri, [], [mnesia_to_khepri_migration]},
@@ -410,6 +411,32 @@ downgrade_and_change_code() ->
               fun({state, Timer, TRef, StatsState, _RoutingBlocked}) ->
                       _ = erlang:cancel_timer(TRef),
                       {state, Timer, StatsState}
+              end),
+        ok = sys:change_code(Name, Name, old_vsn, [])
+    after
+        ok = sys:resume(Name)
+    end.
+
+%% A hot upgrade from a version without the routing block hands
+%% code_change/3 a state without the routing_blocked field, which has to be
+%% added, unblocked.
+code_change_adds_routing_block(Config) ->
+    ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
+    TRef = compaction_timer(Config),
+    ok = rabbit_ct_broker_helpers:rpc(
+           Config, 0, ?MODULE, drop_routing_block_and_change_code, []),
+    ?assertEqual(TRef, compaction_timer(Config)),
+    ?assertNot(is_blocked(Config, 0)),
+    ok.
+
+drop_routing_block_and_change_code() ->
+    Name = rabbit_delayed_message,
+    ok = sys:suspend(Name),
+    try
+        _ = sys:replace_state(
+              Name,
+              fun({state, Timer, TRef, StatsState, _RoutingBlocked}) ->
+                      {state, Timer, TRef, StatsState}
               end),
         ok = sys:change_code(Name, Name, old_vsn, [])
     after

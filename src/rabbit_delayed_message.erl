@@ -248,6 +248,10 @@ code_change(_, {state, Timer, StatsState}, _) ->
     {ok, #state{timer = Timer,
                 compaction_timer = schedule_compaction(),
                 stats_state = StatsState}};
+code_change(_, {state, Timer, CompactionTimer, StatsState}, _) ->
+    {ok, #state{timer = Timer,
+                compaction_timer = CompactionTimer,
+                stats_state = StatsState}};
 code_change(_, State, _) ->
     {ok, State}.
 
