@@ -125,7 +125,11 @@ make_schema_discoverable(Config) ->
 generate_config(Config, Snippet) ->
     File = filename:join(?config(priv_dir, Config), "snippet.conf"),
     ok = file:write_file(File, Snippet),
-    Schemas = rabbit_prelaunch_conf:find_cuttlefish_schemas(
-                rabbit_env:get_context()),
-    cuttlefish_generator:map(cuttlefish_schema:files(Schemas),
+    %% The schema is the only one involved: its translations read no
+    %% other application's settings.
+    Schema = filename:join(
+               [filename:dirname(
+                  filename:dirname(code:which(rabbit_delayed_message))),
+                "priv", "schema", "rabbitmq_delayed_message_exchange.schema"]),
+    cuttlefish_generator:map(cuttlefish_schema:files([Schema]),
                              cuttlefish_conf:files([File])).
