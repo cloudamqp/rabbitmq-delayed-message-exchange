@@ -92,6 +92,7 @@ out_of_range_bookie_opts_are_rejected(Config) ->
                     "delayed_message_exchange.leveled.waste_retention_period_seconds = 0\n",
                     "delayed_message_exchange.leveled.singlefile_compactionpercentage = 101.0\n",
                     "delayed_message_exchange.leveled.maxrunlength_compactionpercentage = 101.0\n",
+                    "delayed_message_exchange.leveled.log_level = warn\n",
                     "delayed_message_exchange.journal_compaction_interval_seconds = -1\n"]],
     ok.
 
