@@ -50,6 +50,14 @@
     [rabbitmq_delayed_message_exchange]
 },
 
+{leveled_log_level,
+    "delayed_message_exchange.leveled.log_level = info",
+    [{rabbitmq_delayed_message_exchange, [
+        {leveled_log_level, info}
+    ]}],
+    [rabbitmq_delayed_message_exchange]
+},
+
 {leveled_waste_retention_period,
     "delayed_message_exchange.leveled.waste_retention_period_seconds = 3600",
     [{rabbitmq_delayed_message_exchange, [

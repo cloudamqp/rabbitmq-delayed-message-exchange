@@ -37,6 +37,17 @@
     {validators, ["delayed_message_exchange_non_negative_integer"]}
 ]}.
 
+%% Level of the logs the Leveled store writes. Leveled's own default, info,
+%% logs a report on every journal roll, compaction run and ledger merge, so
+%% the plugin defaults to warning.
+%%
+%% delayed_message_exchange.leveled.log_level = warning
+
+{mapping, "delayed_message_exchange.leveled.log_level",
+ "rabbitmq_delayed_message_exchange.leveled_log_level", [
+    {datatype, {enum, [debug, info, warning, error, critical]}}
+]}.
+
 %% The settings below are passed straight to the Leveled bookie the plugin
 %% keeps its messages in, under the name Leveled gives them. Leaving one
 %% unset leaves Leveled's own default in place. Their meaning is described in
