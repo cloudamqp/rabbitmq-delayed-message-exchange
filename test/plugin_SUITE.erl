@@ -26,6 +26,7 @@ groups() ->
       {leveled, [], [{group, non_parallel_tests}, {group, fine_stats}, {group, leveled_only}]},
       {leveled_only, [], [reload_strategy_is_recovr,
                           bookie_opts_are_tunable,
+                          bookie_log_level_defaults_to_warning,
                           fixed_bookie_opts_cannot_be_overridden,
                           tuned_bookie_starts,
                           journal_compaction_is_scheduled,
@@ -231,7 +232,8 @@ bookie_opts_are_tunable(Config) ->
               {max_journalsize, 536_870_912},
               {waste_retention_period, 3600},
               {singlefile_compactionpercentage, 40.0},
-              {maxrunlength_compactionpercentage, 80.0}]),
+              {maxrunlength_compactionpercentage, 80.0},
+              {leveled_log_level, info}]),
     ?assertEqual(4, proplists:get_value(max_run_length, Opts)),
     ?assertEqual(4, proplists:get_value(journalcompaction_scoreonein, Opts)),
     ?assertEqual(50_000, proplists:get_value(max_journalobjectcount, Opts)),
@@ -241,6 +243,18 @@ bookie_opts_are_tunable(Config) ->
                  proplists:get_value(singlefile_compactionpercentage, Opts)),
     ?assertEqual(80.0,
                  proplists:get_value(maxrunlength_compactionpercentage, Opts)),
+    ?assertEqual(info, proplists:get_value(log_level, Opts)),
+    ok.
+
+bookie_log_level_defaults_to_warning(Config) ->
+    ?assertEqual(warning,
+                 proplists:get_value(log_level, with_bookie_opts(Config, []))),
+    Bookie = rabbit_ct_broker_helpers:rpc(
+               Config, 0, persistent_term, get,
+               [{rabbit_delayed_message_leveled, bookie}]),
+    ?assertMatch({warning, _}, rabbit_ct_broker_helpers:rpc(
+                                 Config, 0, leveled_bookie, book_logsettings,
+                                 [Bookie])),
     ok.
 
 %% The options the store depends on are not tunable, whatever the

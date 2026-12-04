@@ -377,7 +377,8 @@ rabbit_delayed_message:refresh_config().
 The settings below are passed straight to the Leveled bookie the plugin keeps its messages in,
 under the name Leveled gives them, so Leveled's
 [startup options](https://github.com/martinsumner/leveled/blob/develop-3.4/docs/STARTUP_OPTIONS.md)
-documentation applies to them as well. Leaving one unset leaves Leveled's own default in place.
+documentation applies to them as well. Leaving one unset leaves Leveled's own default in place,
+except for `log_level`.
 They are only read when the store starts, so a change needs a node restart (or a plugin disable and
 re-enable), unlike the compaction interval:
 
@@ -389,8 +390,12 @@ delayed_message_exchange.leveled.journalcompaction_scoreonein = 1
 delayed_message_exchange.leveled.max_journalobjectcount = 200000
 delayed_message_exchange.leveled.max_journalsize = 1GB
 delayed_message_exchange.leveled.waste_retention_period_seconds = 3600
+delayed_message_exchange.leveled.log_level = warning
 ```
 
+ * `log_level`: level of the logs the store writes, one of `debug`, `info`, `warning`, `error` and
+   `critical`. Defaults to `warning`, unlike Leveled's own default of `info`, which logs a report on
+   every journal roll, compaction run and ledger merge. Set it to `info` to get those reports back
  * `max_run_length`: largest number of consecutive journal files one compaction run may rewrite.
    This is what caps how long a run can take. Defaults to `8`
  * `singlefile_compactionpercentage`: percentage of a journal file that may be kept for that file
@@ -412,7 +417,7 @@ delayed_message_exchange.leveled.waste_retention_period_seconds = 3600
 
 In `advanced.config` these are `rabbitmq_delayed_message_exchange` application environment keys of
 the same name, except for `waste_retention_period_seconds`, whose environment key is Leveled's own
-`waste_retention_period`:
+`waste_retention_period`, and `log_level`, whose environment key is `leveled_log_level`:
 
 ```erlang
 [
