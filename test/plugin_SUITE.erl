@@ -166,7 +166,8 @@ init_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_started(Config1, Testcase).
 
 end_per_testcase(Testcase, Config)
-  when Testcase =:= block_and_unblock;
+  when Testcase =:= delayed_messages_count;
+       Testcase =:= block_and_unblock;
        Testcase =:= block_survives_restart;
        Testcase =:= block_survives_server_crash;
        Testcase =:= block_file_is_outside_data_dir;
@@ -689,9 +690,11 @@ delayed_messages_count(Config) ->
 
     setup_fabric(Chan, make_exchange(Ex, <<"direct">>), make_queue(Q)),
 
-    %% The delays must outlast every control plane operation performed below,
-    %% otherwise messages are delivered mid-test and the counts drop.
-    Msgs = [5000, 5000, 5000, 5000, 5000, 5000],
+    %% Messages expiring while the policy is set would lower the counts, so
+    %% routing is blocked until the counts are checked.
+    ok = block(Config, 0),
+
+    Msgs = [500, 200, 300, 200, 300, 400],
 
     publish_messages(Chan, Ex, Msgs),
 
@@ -706,6 +709,7 @@ delayed_messages_count(Config) ->
     %% Same message count returned for modified exchange
     ?assertEqual(6, messages_delayed(Config, <<"/">>, Ex)),
 
+    ok = unblock(Config, 0),
     consume(Chan, Q, Msgs),
 
     ?awaitMatch(0, messages_delayed(Config, <<"/">>, Ex), 5000),
