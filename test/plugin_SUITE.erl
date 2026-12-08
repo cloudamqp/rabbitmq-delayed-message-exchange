@@ -239,7 +239,8 @@ init_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_started(Config1, Testcase).
 
 end_per_testcase(Testcase, Config)
-  when Testcase =:= block_and_unblock;
+  when Testcase =:= delayed_messages_count;
+       Testcase =:= block_and_unblock;
        Testcase =:= block_survives_restart;
        Testcase =:= block_survives_server_crash;
        Testcase =:= block_file_is_outside_data_dir;
@@ -713,22 +714,16 @@ delayed_messages_count(Config) ->
 
     setup_fabric(Chan, make_exchange(Ex, <<"direct">>), make_queue(Q)),
 
+    %% Messages expiring while the policy is set would lower the counts, so
+    %% routing is blocked until the counts are checked.
+    ok = block(Config, 0),
+
     Msgs = [500, 200, 300, 200, 300, 400],
 
     publish_messages(Chan, Ex, Msgs),
 
-    % Let messages schedule.
-    timer:sleep(50),
-    Exchanges = rabbit_ct_broker_helpers:rpc(Config, 0,
-          rabbit_exchange, info_all, [<<"/">>]),
-
-    FilterEx =
-        fun(X) ->
-                {resource, <<"/">>, exchange, Ex} == proplists:get_value(name, X)
-        end,
-
-    [Exchange] = lists:filter(FilterEx, Exchanges),
-    {messages_delayed, 6} = proplists:lookup(messages_delayed, Exchange),
+    %% Publishing is asynchronous, so the count settles shortly after.
+    ?awaitMatch(6, messages_delayed(Config, Ex), 3000),
 
     %% Set a policy for the exchange
     PolicyName = make_policy_name(Config, "1"),
@@ -736,18 +731,12 @@ delayed_messages_count(Config) ->
       Config, 0, PolicyName, <<"^", Ex/binary>>, <<"exchanges">>, [{<<"alternate-exchange">>, <<"altex">>}]),
 
     %% Same message count returned for modified exchange
-    Exchanges2 = rabbit_ct_broker_helpers:rpc(Config, 0,
-          rabbit_exchange, info_all, [<<"/">>]),
+    ?assertEqual(6, messages_delayed(Config, Ex)),
 
-    [Exchange2] = lists:filter(FilterEx, Exchanges2),
-    {messages_delayed, 6} = proplists:lookup(messages_delayed, Exchange2),
-
+    ok = unblock(Config, 0),
     consume(Chan, Q, Msgs),
 
-    Exchanges3 = rabbit_ct_broker_helpers:rpc(Config, 0,
-          rabbit_exchange, info_all, [<<"/">>]),
-    [Exchange3] = lists:filter(FilterEx, Exchanges3),
-    {messages_delayed, 0} = proplists:lookup(messages_delayed, Exchange3),
+    ?awaitMatch(0, messages_delayed(Config, Ex), 5000),
 
     rabbit_ct_broker_helpers:clear_policy(Config, 0, PolicyName),
     rabbit_ct_client_helpers:close_channel(Chan),
