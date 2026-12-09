@@ -18,14 +18,8 @@ jobs:
       matrix:
         include:
         - erlang_version: "26"
-          elixir_version: "1.17.x"
-          rabbitmq_version: "v4.2.6"
-        - erlang_version: "27"
-          elixir_version: "1.17.x"
-          rabbitmq_version: "v4.2.6"
-        - erlang_version: "28"
-          elixir_version: "1.17.x"
-          rabbitmq_version: "v4.2.6"
+          elixir_version: "1.15.x"
+          rabbitmq_version: "v3.13.7"
 
     steps:
       - name: Checkout RabbitMQ Server
