@@ -128,6 +128,75 @@ different exchange type, like `"topic"` for example. You can also
 specify exchange types provided by plugins. Note that this argument is
 **required** and **must** refer to an **existing exchange type**.
 
+## Blocking Routing During Upgrades
+
+While nodes restart during a rolling upgrade, quorum queues elect new leaders
+and classic queue processes stop. A delayed message whose delay expires at that
+moment can find no route and is then dropped silently. To avoid that, routing of
+expired delayed messages can be **blocked** before the upgrade and **unblocked**
+after it.
+
+The block is per node: each node keeps its own delayed messages and its own
+block. Since a queue may live on another node than the delayed message, block
+every node before the upgrade, and unblock every node after it:
+
+``` bash
+rabbitmqctl -n rabbit@node1 eval 'rabbit_delayed_message:block_routing().'
+# ... the same for every node, then the rolling upgrade ...
+rabbitmqctl -n rabbit@node1 eval 'rabbit_delayed_message:unblock_routing().'
+
+# the state of a node
+rabbitmqctl -n rabbit@node1 eval 'rabbit_delayed_message:is_routing_blocked().'
+```
+
+While routing is blocked on a node:
+
+ * every `x-delayed-message` exchange keeps accepting and storing delayed
+   messages on that node, but routes none of them when their delay expires:
+   they stay stored, and still count in `messages_delayed`
+ * messages published **without** a delay are routed as usual
+ * the block is written to disk before `block_routing()` returns, so the node
+   comes back blocked after a restart
+
+Once unblocked, the node routes the messages that expired meanwhile, in delay
+order, in the background.
+
+The block is an empty marker file next to the node's data directory: routing is
+blocked while `<data dir>-delayed-message-exchange/routing_blocked` exists (for
+example `/var/lib/rabbitmq/mnesia/rabbit@hostname-delayed-message-exchange/routing_blocked`).
+Creating it by hand while a node is down makes it start blocked. It is kept
+outside the data directory because enabling the `khepri_db` feature flag
+deletes most of the data directory's content. Later versions of the plugin
+use the same file, so a node blocked here stays blocked after an upgrade to
+RabbitMQ 4.2 with a plugin version that has the block (v4.2.8 or later).
+
+Nodes running a plugin version without this feature ignore the block.
+
+### Loading the Block on a Running Node
+
+A node running v3.13.0 of the plugin can get the block without a restart, by
+hot loading the `rabbit_delayed_message` module built from this version. Copy
+`ebin/rabbit_delayed_message.beam` over the one in the expanded plugin, in
+`<data dir>-plugins-expand/rabbitmq_delayed_message_exchange-*/ebin/`, then:
+
+``` bash
+rabbitmqctl eval '
+S = rabbit_delayed_message,
+ok = sys:suspend(S),
+try
+    true = code:soft_purge(S),
+    {module, S} = code:load_file(S),
+    ok = sys:change_code(S, S, undefined, [])
+after
+    sys:resume(S)
+end.'
+```
+
+The server is suspended while the module is loaded, so that it converts its
+state before it handles anything with the new code. The expanded plugin is
+recreated from the plugin archive when the node starts, so replace the archive
+too: a node that restarts with v3.13.0 ignores the block.
+
 ## Performance Impact ##
 
 Due to the `"x-delayed-type"` argument, one could use this exchange in
