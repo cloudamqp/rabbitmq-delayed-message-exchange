@@ -36,7 +36,7 @@ groups() ->
                                 string_delay_header,
                                 block_and_unblock,
                                 block_survives_restart,
-                                block_after_hot_upgrade
+                                block_after_hot_load
                                ]},
      {fine_stats, [], [
                        e2e_nodelay,
@@ -89,7 +89,7 @@ init_per_testcase(Testcase, Config) ->
 end_per_testcase(Testcase, Config)
   when Testcase =:= block_and_unblock;
        Testcase =:= block_survives_restart;
-       Testcase =:= block_after_hot_upgrade ->
+       Testcase =:= block_after_hot_load ->
     %% Never leave routing blocked behind for the next test cases.
     _ = (catch unblock(Config)),
     rabbit_ct_helpers:testcase_finished(Config, Testcase);
@@ -458,9 +458,9 @@ block_survives_restart(Config) ->
     rabbit_ct_client_helpers:close_channel(Chan2),
     ok.
 
-%% A server running a version without the block has a state without its
-%% field. Hot loading this version converts it in code_change/3.
-block_after_hot_upgrade(Config) ->
+%% A hot load leaves the server without the block flag in its process
+%% dictionary: it reads the marker file then.
+block_after_hot_load(Config) ->
     Chan = rabbit_ct_client_helpers:open_channel(Config),
 
     Ex = make_exchange_name(Config, "1"),
@@ -470,12 +470,15 @@ block_after_hot_upgrade(Config) ->
     publish_messages(Chan, Ex, [500]),
 
     ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
-    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_upgrade, []),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
 
     ok = block(Config),
     publish_messages(Chan, Ex, [100]),
     timer:sleep(1500),
     ?assertEqual(0, queue_message_count(Chan, Q)),
+
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
+    ?assert(is_blocked(Config)),
 
     ok = unblock(Config),
     {ok, Result} = consume(Chan, Q, [100, 500]),
@@ -486,16 +489,13 @@ block_after_hot_upgrade(Config) ->
     rabbit_ct_client_helpers:close_channel(Chan),
     ok.
 
-%% Runs on the broker node: turns the state back into the one of v3.13.0
-%% and does what a hot upgrade does.
-hot_upgrade() ->
+%% Runs on the broker node: loads the module again, and clears the flag as
+%% a first hot load from v3.13.0 leaves it.
+hot_load() ->
     S = rabbit_delayed_message,
-    ok = sys:suspend(S),
-    _ = sys:replace_state(S, fun(St) ->
-                                     {state, element(2, St), element(3, St)}
-                             end),
-    ok = sys:change_code(S, S, undefined, []),
-    ok = sys:resume(S).
+    _ = sys:replace_state(S, fun(St) -> erase(routing_blocked), St end),
+    {module, S} = c:l(S),
+    ok.
 
 block(Config) ->
     rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_delayed_message,

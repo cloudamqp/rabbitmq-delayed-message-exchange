@@ -62,10 +62,7 @@
 -define(INDEX_TABLE_NAME, append_to_atom(?TABLE_NAME, "_index")).
 
 -record(state, {timer,
-                stats_state,
-                %% Whether routing of expired messages is blocked on this
-                %% node, persisted as a marker file, see block_routing/0.
-                routing_blocked = false :: boolean()}).
+                stats_state}).
 
 -record(delay_key,
         { timestamp, %% timestamp delay
@@ -155,19 +152,21 @@ is_routing_blocked() ->
 
 init([]) ->
     _ = recover(),
-    {ok, #state{timer = not_set,
-                routing_blocked = read_routing_block()}}.
+    {ok, #state{timer = not_set}}.
 
 handle_call({delay_message, Exchange, Message, Delay},
-            _From, State = #state{timer = CurrTimer,
-                                  routing_blocked = true}) ->
-    %% Routing is blocked: store the message, but start no timer until
-    %% routing is unblocked.
-    store_delayed(erlang:system_time(milli_seconds) + Delay, Exchange, Message),
-    {reply, {ok, CurrTimer}, State};
-handle_call({delay_message, Exchange, Message, Delay},
             _From, State = #state{timer = CurrTimer}) ->
-    Reply = {ok, NewTimer} = internal_delay_message(CurrTimer, Exchange, Message, Delay),
+    Reply = {ok, NewTimer} =
+        case routing_blocked() of
+            true ->
+                %% Store the message, but start no timer until routing is
+                %% unblocked.
+                store_delayed(erlang:system_time(milli_seconds) + Delay,
+                              Exchange, Message),
+                {ok, CurrTimer};
+            false ->
+                internal_delay_message(CurrTimer, Exchange, Message, Delay)
+        end,
     State2 = State#state{timer = NewTimer},
     {reply, Reply, State2};
 handle_call(block_routing, _From, State) ->
@@ -177,7 +176,8 @@ handle_call(block_routing, _From, State) ->
                             "delayed messages blocked on this node"),
             %% A pending timer is left to fire: it finds routing blocked
             %% and stops.
-            {reply, ok, State#state{routing_blocked = true}};
+            put(routing_blocked, true),
+            {reply, ok, State};
         {error, _} = Error ->
             {reply, Error, State}
     end;
@@ -193,61 +193,74 @@ handle_call(unblock_routing, _From, State = #state{timer = CurrTimer}) ->
                     not_set -> ok;
                     _       -> erlang:cancel_timer(CurrTimer)
                 end,
-            {reply, ok, State#state{routing_blocked = false,
-                                    timer = maybe_delay_first()}};
+            put(routing_blocked, false),
+            {reply, ok, State#state{timer = maybe_delay_first()}};
         {error, _} = Error ->
             {reply, Error, State}
     end;
-handle_call(is_routing_blocked, _From,
-            State = #state{routing_blocked = Blocked}) ->
-    {reply, Blocked, State};
+handle_call(is_routing_blocked, _From, State) ->
+    {reply, routing_blocked(), State};
 handle_call(refresh_config, _From, State) ->
     {reply, ok, refresh_config(State)};
 handle_call(_Req, _From, State) ->
     {reply, unknown_request, State}.
 
-handle_cast(go, State = #state{routing_blocked = true}) ->
-    rabbit_log:info("Delayed message exchange: routing of expired delayed "
-                    "messages is blocked on this node"),
-    {noreply, refresh_config(State)};
 handle_cast(go, State) ->
     State2 = refresh_config(State),
-    {noreply, State2#state{timer = maybe_delay_first()}};
+    Timer = case routing_blocked() of
+                true ->
+                    rabbit_log:info("Delayed message exchange: routing of "
+                                    "expired delayed messages is blocked on "
+                                    "this node"),
+                    not_set;
+                false ->
+                    maybe_delay_first()
+            end,
+    {noreply, State2#state{timer = Timer}};
 handle_cast(_C, State) ->
     {noreply, State}.
 
-handle_info({timeout, _TimerRef, {deliver, _Key}},
-            State = #state{routing_blocked = true}) ->
-    %% Routing is blocked: leave the message in the store and stop the
-    %% timer. Unblocking restarts it.
-    {noreply, State#state{timer = not_set}};
 handle_info({timeout, _TimerRef, {deliver, Key}}, State) ->
-    case mnesia:dirty_read(?TABLE_NAME, Key) of
-        [] ->
-            mnesia:dirty_delete(?INDEX_TABLE_NAME, Key);
-        Deliveries ->
-            _ = route(Key, Deliveries, State),
-            mnesia:dirty_delete(?TABLE_NAME, Key),
-            mnesia:dirty_delete(?INDEX_TABLE_NAME, Key)
-    end,
-    {noreply, State#state{timer = maybe_delay_first()}};
+    case routing_blocked() of
+        true ->
+            %% Leave the message in the store and stop the timer.
+            %% Unblocking restarts it.
+            {noreply, State#state{timer = not_set}};
+        false ->
+            case mnesia:dirty_read(?TABLE_NAME, Key) of
+                [] ->
+                    mnesia:dirty_delete(?INDEX_TABLE_NAME, Key);
+                Deliveries ->
+                    _ = route(Key, Deliveries, State),
+                    mnesia:dirty_delete(?TABLE_NAME, Key),
+                    mnesia:dirty_delete(?INDEX_TABLE_NAME, Key)
+            end,
+            {noreply, State#state{timer = maybe_delay_first()}}
+    end;
 handle_info(_I, State) ->
     {noreply, State}.
 
 terminate(_, _) ->
     ok.
 
-%% States from before the routing block lack its field. The marker file is
-%% read, as it may have been created by hand.
-code_change(_, {state, Timer, StatsState}, _) ->
-    {ok, #state{timer = Timer,
-                stats_state = StatsState,
-                routing_blocked = read_routing_block()}};
-code_change(_, State, _) ->
-    {ok, State}.
+code_change(_, State, _) -> {ok, State}.
 
 %%--------------------------------------------------------------------
 %% Routing block
+
+%% The flag is kept in the process dictionary, not in #state{}, so that
+%% this module can be hot loaded on a node running v3.13.0 of the plugin
+%% without a state conversion. Unset after a start or a hot load: the
+%% marker file decides then.
+routing_blocked() ->
+    case get(routing_blocked) of
+        undefined ->
+            Blocked = read_routing_block(),
+            put(routing_blocked, Blocked),
+            Blocked;
+        Blocked ->
+            Blocked
+    end.
 
 block_call(Request) ->
     try

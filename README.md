@@ -180,22 +180,13 @@ hot loading the `rabbit_delayed_message` module built from this version. Copy
 `<data dir>-plugins-expand/rabbitmq_delayed_message_exchange-*/ebin/`, then:
 
 ``` bash
-rabbitmqctl eval '
-S = rabbit_delayed_message,
-ok = sys:suspend(S),
-try
-    true = code:soft_purge(S),
-    {module, S} = code:load_file(S),
-    ok = sys:change_code(S, S, undefined, [])
-after
-    sys:resume(S)
-end.'
+rabbitmqctl eval 'c:l(rabbit_delayed_message).'
 ```
 
-The server is suspended while the module is loaded, so that it converts its
-state before it handles anything with the new code. The expanded plugin is
-recreated from the plugin archive when the node starts, so replace the archive
-too: a node that restarts with v3.13.0 ignores the block.
+The running server picks up the new code with its next message, and needs no
+state conversion. The expanded plugin is recreated from the plugin archive when
+the node starts, so replace the archive too: a node that restarts with v3.13.0
+ignores the block.
 
 ## Performance Impact ##
 
