@@ -21,6 +21,8 @@
                     {requires, external_infrastructure},
                     {enables, rabbit_registry}]}).
 
+-define(BLOCK_CALL_TIMEOUT, 30000).
+
 -behaviour(gen_server).
 
 -export([start_link/0, delay_message/3, setup_mnesia/0, disable_plugin/0, go/0]).
@@ -32,6 +34,12 @@
 -export([refresh_config/0,
          table_name/0,
          index_table_name/0]).
+
+%% Operator exports: blocking routing of expired delayed messages, see
+%% block_routing/0
+-export([block_routing/0,
+         unblock_routing/0,
+         is_routing_blocked/0]).
 
 -import(rabbit_delayed_message_utils, [swap_delay_header/1]).
 
@@ -112,6 +120,34 @@ messages_delayed(Exchange) ->
 refresh_config() ->
     gen_server:call(?MODULE, refresh_config).
 
+%% Blocks the routing of expired delayed messages on this node.
+%%
+%% Meant for rolling upgrades: while nodes restart, quorum queues elect new
+%% leaders and classic queue processes stop, and a delayed message routed
+%% then finds no route and is dropped. While routing is blocked, every
+%% x-delayed-message exchange keeps accepting and storing messages on this
+%% node, but none is routed when its delay expires: it stays in the store.
+%% Messages published without a delay are not affected: the publishing
+%% channel routes them, and the publisher learns about a failed route.
+%%
+%% The block is persisted as an empty marker file, written to disk before
+%% this returns, so a node restarting while blocked comes back blocked.
+%% Blocking when already blocked is a no-op.
+-spec block_routing() -> ok | {error, term()}.
+block_routing() ->
+    block_call(block_routing).
+
+%% Lifts the block on this node. Unblocking when not blocked is a no-op. It
+%% does not route anything itself: the server then routes the messages that
+%% expired while blocked, in delay order, in the background.
+-spec unblock_routing() -> ok | {error, term()}.
+unblock_routing() ->
+    block_call(unblock_routing).
+
+-spec is_routing_blocked() -> boolean() | {error, term()}.
+is_routing_blocked() ->
+    block_call(is_routing_blocked).
+
 %%--------------------------------------------------------------------
 
 init([]) ->
@@ -120,9 +156,50 @@ init([]) ->
 
 handle_call({delay_message, Exchange, Message, Delay},
             _From, State = #state{timer = CurrTimer}) ->
-    Reply = {ok, NewTimer} = internal_delay_message(CurrTimer, Exchange, Message, Delay),
+    Reply = {ok, NewTimer} =
+        case routing_blocked() of
+            true ->
+                %% Store the message, but start no timer until routing is
+                %% unblocked.
+                store_delayed(erlang:system_time(milli_seconds) + Delay,
+                              Exchange, Message),
+                {ok, CurrTimer};
+            false ->
+                internal_delay_message(CurrTimer, Exchange, Message, Delay)
+        end,
     State2 = State#state{timer = NewTimer},
     {reply, Reply, State2};
+handle_call(block_routing, _From, State) ->
+    case write_routing_block(true) of
+        ok ->
+            rabbit_log:info("Delayed message exchange: routing of expired "
+                            "delayed messages blocked on this node"),
+            %% A pending timer is left to fire: it finds routing blocked
+            %% and stops.
+            put(routing_blocked, true),
+            {reply, ok, State};
+        {error, _} = Error ->
+            {reply, Error, State}
+    end;
+handle_call(unblock_routing, _From, State = #state{timer = CurrTimer}) ->
+    case write_routing_block(false) of
+        ok ->
+            rabbit_log:info("Delayed message exchange: routing of expired "
+                            "delayed messages unblocked on this node"),
+            %% No timer runs while blocked, but one started before the
+            %% block may still be pending: replace it so that it does not
+            %% fire twice.
+            _ = case CurrTimer of
+                    not_set -> ok;
+                    _       -> erlang:cancel_timer(CurrTimer)
+                end,
+            put(routing_blocked, false),
+            {reply, ok, State#state{timer = maybe_delay_first()}};
+        {error, _} = Error ->
+            {reply, Error, State}
+    end;
+handle_call(is_routing_blocked, _From, State) ->
+    {reply, routing_blocked(), State};
 handle_call(refresh_config, _From, State) ->
     {reply, ok, refresh_config(State)};
 handle_call(_Req, _From, State) ->
@@ -130,20 +207,36 @@ handle_call(_Req, _From, State) ->
 
 handle_cast(go, State) ->
     State2 = refresh_config(State),
-    {noreply, State2#state{timer = maybe_delay_first()}};
+    Timer = case routing_blocked() of
+                true ->
+                    rabbit_log:info("Delayed message exchange: routing of "
+                                    "expired delayed messages is blocked on "
+                                    "this node"),
+                    not_set;
+                false ->
+                    maybe_delay_first()
+            end,
+    {noreply, State2#state{timer = Timer}};
 handle_cast(_C, State) ->
     {noreply, State}.
 
 handle_info({timeout, _TimerRef, {deliver, Key}}, State) ->
-    case mnesia:dirty_read(?TABLE_NAME, Key) of
-        [] ->
-            mnesia:dirty_delete(?INDEX_TABLE_NAME, Key);
-        Deliveries ->
-            _ = route(Key, Deliveries, State),
-            mnesia:dirty_delete(?TABLE_NAME, Key),
-            mnesia:dirty_delete(?INDEX_TABLE_NAME, Key)
-    end,
-    {noreply, State#state{timer = maybe_delay_first()}};
+    case routing_blocked() of
+        true ->
+            %% Leave the message in the store and stop the timer.
+            %% Unblocking restarts it.
+            {noreply, State#state{timer = not_set}};
+        false ->
+            case mnesia:dirty_read(?TABLE_NAME, Key) of
+                [] ->
+                    mnesia:dirty_delete(?INDEX_TABLE_NAME, Key);
+                Deliveries ->
+                    _ = route(Key, Deliveries, State),
+                    mnesia:dirty_delete(?TABLE_NAME, Key),
+                    mnesia:dirty_delete(?INDEX_TABLE_NAME, Key)
+            end,
+            {noreply, State#state{timer = maybe_delay_first()}}
+    end;
 handle_info(_I, State) ->
     {noreply, State}.
 
@@ -151,6 +244,71 @@ terminate(_, _) ->
     ok.
 
 code_change(_, State, _) -> {ok, State}.
+
+%%--------------------------------------------------------------------
+%% Routing block
+
+%% The flag is kept in the process dictionary, not in #state{}, so that
+%% this module can be hot loaded on a node running v3.13.0 of the plugin
+%% without a state conversion. Unset after a start or a hot load: the
+%% marker file decides then.
+routing_blocked() ->
+    case get(routing_blocked) of
+        undefined ->
+            Blocked = read_routing_block(),
+            put(routing_blocked, Blocked),
+            Blocked;
+        Blocked ->
+            Blocked
+    end.
+
+block_call(Request) ->
+    try
+        gen_server:call(?MODULE, Request, ?BLOCK_CALL_TIMEOUT)
+    catch
+        exit:{noproc, _}  -> {error, not_running};
+        exit:{timeout, _} -> {error, timeout}
+    end.
+
+%% `<data dir>-delayed-message-exchange/routing_blocked', next to the data
+%% directory like RabbitMQ's own `<node>-feature_flags' and
+%% `<node>-plugins-expand'. Kept outside the data directory because enabling
+%% khepri_db deletes most of its content. Later versions of the plugin use
+%% the same file, so a block set here holds across the upgrade.
+routing_block_file() ->
+    filename:join(rabbit:data_dir() ++ "-delayed-message-exchange",
+                  "routing_blocked").
+
+%% A file that cannot be checked counts as present: holding messages back
+%% is safer than routing them while an operator may have blocked the node.
+read_routing_block() ->
+    File = routing_block_file(),
+    case file:read_file_info(File) of
+        {ok, _} ->
+            true;
+        {error, enoent} ->
+            false;
+        {error, Reason} ->
+            rabbit_log:error("Delayed message exchange: could not check "
+                             "routing block file ~ts (~tp), blocking routing "
+                             "on this node", [File, Reason]),
+            true
+    end.
+
+%% The marker file is synced to disk when created, so the block survives a
+%% crash or a restart right after.
+write_routing_block(true) ->
+    File = routing_block_file(),
+    case filelib:ensure_dir(File) of
+        ok                 -> file:write_file(File, <<>>, [sync]);
+        {error, _} = Error -> Error
+    end;
+write_routing_block(false) ->
+    case file:delete(routing_block_file()) of
+        ok              -> ok;
+        {error, enoent} -> ok;
+        {error, _} = E  -> E
+    end.
 
 %%--------------------------------------------------------------------
 
@@ -186,10 +344,7 @@ internal_delay_message(CurrTimer, Exchange, Message, Delay) ->
     Now = erlang:system_time(milli_seconds),
     %% keys are timestamps in milliseconds,in the future
     DelayTS = Now + Delay,
-    mnesia:dirty_write(?INDEX_TABLE_NAME,
-                       make_index(DelayTS, Exchange)),
-    mnesia:dirty_write(?TABLE_NAME,
-                       make_delay(DelayTS, Exchange, Message)),
+    store_delayed(DelayTS, Exchange, Message),
     case CurrTimer of
         not_set ->
             %% No timer in progress, so we start our own.
@@ -209,6 +364,12 @@ internal_delay_message(CurrTimer, Exchange, Message, Delay) ->
                     {ok, CurrTimer}
             end
     end.
+
+store_delayed(DelayTS, Exchange, Message) ->
+    mnesia:dirty_write(?INDEX_TABLE_NAME,
+                       make_index(DelayTS, Exchange)),
+    mnesia:dirty_write(?TABLE_NAME,
+                       make_delay(DelayTS, Exchange, Message)).
 
 %% Key will be used upon message receipt to fetch
 %% the deliveries from the database

@@ -33,7 +33,10 @@ groups() ->
                                 node_restart_before_delay_expires,
                                 node_restart_after_delay_expires,
                                 no_message_for_index,
-                                string_delay_header
+                                string_delay_header,
+                                block_and_unblock,
+                                block_survives_restart,
+                                block_after_hot_load
                                ]},
      {fine_stats, [], [
                        e2e_nodelay,
@@ -83,6 +86,13 @@ init_per_testcase(Testcase, Config) ->
     reset_publish_out_stats(Config),
     rabbit_ct_helpers:testcase_started(Config1, Testcase).
 
+end_per_testcase(Testcase, Config)
+  when Testcase =:= block_and_unblock;
+       Testcase =:= block_survives_restart;
+       Testcase =:= block_after_hot_load ->
+    %% Never leave routing blocked behind for the next test cases.
+    _ = (catch unblock(Config)),
+    rabbit_ct_helpers:testcase_finished(Config, Testcase);
 end_per_testcase(Testcase, Config) ->
     rabbit_ct_helpers:testcase_finished(Config, Testcase).
 
@@ -376,6 +386,133 @@ string_delay_header(Config) ->
     ?assertEqual(Sorted, Result),
 
     ok.
+
+%% While routing is blocked, no delayed message is routed when it expires;
+%% unblocking routes them in delay order. Messages without a delay are
+%% routed as usual.
+block_and_unblock(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+    setup_fabric(Chan, make_exchange(Ex, <<"direct">>), make_queue(Q)),
+
+    %% Published before the block, so a timer is pending when routing gets
+    %% blocked.
+    publish_messages(Chan, Ex, [1000]),
+
+    ?assertNot(is_blocked(Config)),
+    ok = block(Config),
+    ?assert(is_blocked(Config)),
+    ok = block(Config),
+
+    publish_messages(Chan, Ex, [300, 100]),
+    publish_messages(Chan, Ex, [0]),
+
+    timer:sleep(2000),
+    ?assertEqual(1, queue_message_count(Chan, Q)),
+
+    ok = unblock(Config),
+    ?assertNot(is_blocked(Config)),
+    ok = unblock(Config),
+
+    {ok, Result} = consume(Chan, Q, [0, 100, 300, 1000]),
+    ?assertEqual([0, 100, 300, 1000], Result),
+
+    amqp_channel:call(Chan, #'exchange.delete' { exchange = Ex }),
+    amqp_channel:call(Chan, #'queue.delete' { queue = Q }),
+    rabbit_ct_client_helpers:close_channel(Chan),
+    ok.
+
+%% A node restarting while blocked comes back blocked, and keeps the messages
+%% that expired.
+block_survives_restart(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+    setup_fabric(Chan, make_durable_exchange(Ex, <<"direct">>),
+                 make_durable_queue(Q)),
+
+    ok = block(Config),
+
+    Msgs = [400, 100, 300, 200],
+    amqp_channel:call(Chan, #'confirm.select'{}),
+    publish_messages(Chan, Ex, Msgs),
+    amqp_channel:wait_for_confirms_or_die(Chan),
+    timer:sleep(lists:max(Msgs) + 500),
+
+    rabbit_ct_broker_helpers:restart_node(Config, 0),
+    Chan2 = rabbit_ct_client_helpers:open_channel(Config),
+
+    ?assert(is_blocked(Config)),
+    timer:sleep(1000),
+    ?assertEqual(0, queue_message_count(Chan2, Q)),
+
+    ok = unblock(Config),
+    {ok, Result} = consume(Chan2, Q, Msgs),
+    ?assertEqual(lists:sort(Msgs), Result),
+
+    amqp_channel:call(Chan2, #'exchange.delete' { exchange = Ex }),
+    amqp_channel:call(Chan2, #'queue.delete' { queue = Q }),
+    rabbit_ct_client_helpers:close_channel(Chan2),
+    ok.
+
+%% A hot load leaves the server without the block flag in its process
+%% dictionary: it reads the marker file then.
+block_after_hot_load(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+    setup_fabric(Chan, make_exchange(Ex, <<"direct">>), make_queue(Q)),
+
+    publish_messages(Chan, Ex, [500]),
+
+    ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
+
+    ok = block(Config),
+    publish_messages(Chan, Ex, [100]),
+    timer:sleep(1500),
+    ?assertEqual(0, queue_message_count(Chan, Q)),
+
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
+    ?assert(is_blocked(Config)),
+
+    ok = unblock(Config),
+    {ok, Result} = consume(Chan, Q, [100, 500]),
+    ?assertEqual([100, 500], Result),
+
+    amqp_channel:call(Chan, #'exchange.delete' { exchange = Ex }),
+    amqp_channel:call(Chan, #'queue.delete' { queue = Q }),
+    rabbit_ct_client_helpers:close_channel(Chan),
+    ok.
+
+%% Runs on the broker node: loads the module again, and clears the flag as
+%% a first hot load from v3.13.0 leaves it.
+hot_load() ->
+    S = rabbit_delayed_message,
+    _ = sys:replace_state(S, fun(St) -> erase(routing_blocked), St end),
+    {module, S} = c:l(S),
+    ok.
+
+block(Config) ->
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_delayed_message,
+                                 block_routing, []).
+
+unblock(Config) ->
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_delayed_message,
+                                 unblock_routing, []).
+
+is_blocked(Config) ->
+    rabbit_ct_broker_helpers:rpc(Config, 0, rabbit_delayed_message,
+                                 is_routing_blocked, []).
+
+queue_message_count(Chan, Q) ->
+    #'queue.declare_ok'{message_count = N} =
+        amqp_channel:call(Chan, #'queue.declare'{queue = Q, passive = true}),
+    N.
 
 setup_fabric(Chan, ExDeclare, QueueDeclare) ->
     setup_fabric(Chan, ExDeclare, QueueDeclare, <<>>).
