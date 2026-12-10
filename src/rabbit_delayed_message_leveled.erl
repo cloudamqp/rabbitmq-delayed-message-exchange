@@ -104,6 +104,7 @@ start_db() ->
                           "rabbit_delayed_message",
                           "leveled"]),
     ok = filelib:ensure_path(Path),
+    ok = rabbit_delayed_message_leveled_manifest:upgrade(Path),
     {ok, Bookie} = leveled_bookie:book_start(start_opts(Path)),
     ?BOOKIE(Bookie).
 
