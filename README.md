@@ -44,6 +44,14 @@ The latest version of this plugin [requires Erlang 27.0 or later versions](https
 RabbitMQ 4.3.3 dropped support for Erlang 26, so Erlang 26 nodes cannot run this
 version of the plugin.
 
+### Upgrading to Erlang 29
+
+Erlang 29 changed the internal format of arrays, which Leveled stores in its ledger
+manifest files. When a node starts on Erlang 29 or later, the plugin converts the
+manifests written on Erlang 28 or older before it opens the store. Once a node has run
+on Erlang 29, its store can no longer be read on Erlang 28 or older, so the node cannot
+go back to those versions.
+
 
 ## Feature Flags
 
