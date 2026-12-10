@@ -50,4 +50,4 @@ jobs:
         if: always()
         with:
           name: test-logs-${{ matrix.erlang_version }}
-          path: ${{ env.SERVER_FOLDER }}/logs/
+          path: ${{ env.PLUGIN_FOLDER }}/logs/
