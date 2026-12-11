@@ -57,3 +57,33 @@ jobs:
           name: artifact_erlang_${{ matrix.erlang_version }}
           path: |
             ${{ env.PLUGIN_FOLDER }}/plugins/rabbitmq_delayed_message_exchange*.ez
+
+  release:
+    name: Create release
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@v4
+        with:
+          pattern: artifact_erlang_*
+          path: artifacts
+
+      - name: Zip packages
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          for dir in artifacts/artifact_erlang_*; do
+            otp="${dir##*_}"
+            (cd "$dir" && zip "$GITHUB_WORKSPACE/rabbitmq_delayed_message_exchange-$version-erlang-$otp.zip" *.ez)
+          done
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --draft --verify-tag --generate-notes \
+            rabbitmq_delayed_message_exchange-*.zip
