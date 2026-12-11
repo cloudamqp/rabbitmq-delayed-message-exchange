@@ -542,9 +542,9 @@ The EZ file is created in the `plugins` directory.
 1. Update `RABBITMQ_VERSION` in `Makefile` to the target RabbitMQ release (e.g. `v4.3.3`)
 1. Update `broker_version_requirements` in the `PROJECT_APP_EXTRA_KEYS` block of `Makefile` to the oldest patch release the artifacts can load on, which need not be `RABBITMQ_VERSION` but must not predate the first release requiring the Erlang version used to build them
 1. Update the RabbitMQ and Erlang versions in `.github/workflows/test.yml` and `.github/workflows/package.yml`
-1. Push a tag (i.e. `v4.3.3`) with the matching version
-1. The Package workflow (`.github/workflows/package.yml`) builds the `.ez` artifacts on push
-1. Attach the produced `rabbitmq_delayed_message_exchange*.ez` and `leveled*.ez` files to a GitHub release
+1. Push a tag with the plugin version (e.g. `v4.3.6`). It need not match `RABBITMQ_VERSION`: the Package workflow uses it as the version of the built plugin
+1. The Package workflow (`.github/workflows/package.yml`) builds the `.ez` artifacts and creates a draft release for the tag, with generated notes and a `rabbitmq_delayed_message_exchange-<version>-erlang-<otp>.zip` for each Erlang version it builds with
+1. Download and test the zips from the draft, edit the notes if needed, then publish the release
 
 ## LICENSE
 
