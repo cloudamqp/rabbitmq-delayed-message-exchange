@@ -197,11 +197,10 @@ The EZ file is created in the `bazel-bin` directory.
 
 ## Creating a Release
 
-1. Update `broker_version_requirements` in `helpers.bzl` & `Makefile` (Optional)
-1. Update the plugin version in `MODULE.bazel`
-1. Push a tag (i.e. `v3.13.0`) with the matching version
-1. Allow the Release workflow to run and create a draft release
-1. Review and publish the release
+1. Update `broker_version_requirements` in `Makefile` (Optional)
+1. Push a tag with the plugin version (i.e. `v3.13.1`). The Package workflow uses it as the version of the built plugin
+1. The Package workflow (`.github/workflows/package.yml`) builds the `.ez` file and creates a draft release for the tag, with generated notes and a `rabbitmq_delayed_message_exchange-<version>-erlang-<otp>.zip` for each Erlang version it builds with
+1. Download and test the zips from the draft, edit the notes if needed, then publish the release
 
 ## LICENSE ##
 
