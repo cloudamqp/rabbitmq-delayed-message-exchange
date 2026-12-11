@@ -101,9 +101,11 @@ bookie_opts(Path) ->
 write_store(Path) ->
     {ok, Bookie} = leveled_bookie:book_start(bookie_opts(Path)),
     [put_key(Bookie, I) || I <- lists:seq(1, ?KEYS)],
-    ok = leveled_bookie:book_close(Bookie),
-    ?assertNotEqual([], manifest_files(Path)),
-    ok.
+    %% The penciller's clerk writes the manifest in the background, and
+    %% closing the bookie drops the work the clerk has not started yet.
+    rabbit_ct_helpers:await_condition(
+      fun() -> manifest_files(Path) =/= [] end, 30000),
+    leveled_bookie:book_close(Bookie).
 
 %% pause only asks the caller to slow down, the object is stored.
 put_key(Bookie, I) ->
