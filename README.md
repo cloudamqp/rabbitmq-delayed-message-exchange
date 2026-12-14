@@ -213,6 +213,10 @@ channel.exchangeDeclare("my-exchange", "x-delayed-message", true, false, args);
 Note that we pass an extra header called `x-delayed-type`, more on it
 under the _Routing_ section.
 
+When adding an exchange in the management UI, selecting the type
+`x-delayed-message` fills in the `x-delayed-type` argument with `direct`,
+which can then be changed.
+
 Once we have the exchange declared we can publish messages providing a
 header telling the plugin for how long to delay our messages:
 
