@@ -39,7 +39,8 @@ groups() ->
                                 block_survives_restart,
                                 block_survives_server_crash,
                                 block_file_is_outside_data_dir,
-                                block_file_created_while_node_is_down
+                                block_file_created_while_node_is_down,
+                                block_after_hot_load
                                ]},
      {fine_stats, [], [
                        e2e_nodelay,
@@ -94,7 +95,8 @@ end_per_testcase(Testcase, Config)
        Testcase =:= block_survives_restart;
        Testcase =:= block_survives_server_crash;
        Testcase =:= block_file_is_outside_data_dir;
-       Testcase =:= block_file_created_while_node_is_down ->
+       Testcase =:= block_file_created_while_node_is_down;
+       Testcase =:= block_after_hot_load ->
     %% Never leave routing blocked behind for the next test cases.
     NodeCount = length(rabbit_ct_broker_helpers:get_node_configs(Config,
                                                                  nodename)),
@@ -532,6 +534,45 @@ block_file_created_while_node_is_down(Config) ->
     ?assert(is_blocked(Config, 0)),
     ok = unblock(Config, 0),
     ?assertNot(filelib:is_regular(File)),
+    ok.
+
+%% A hot load leaves the server without the block flag in its process
+%% dictionary: it reads the marker file then.
+block_after_hot_load(Config) ->
+    Chan = rabbit_ct_client_helpers:open_channel(Config),
+
+    Ex = make_exchange_name(Config, "1"),
+    Q = make_queue_name(Config, "1"),
+    setup_fabric(Chan, make_exchange(Ex, <<"direct">>), make_queue(Q)),
+
+    publish_messages(Chan, Ex, [500]),
+
+    ok = rabbit_ct_broker_helpers:add_code_path_to_all_nodes(Config, ?MODULE),
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
+
+    ok = block(Config, 0),
+    publish_messages(Chan, Ex, [100]),
+    timer:sleep(1500),
+    ?assertEqual(0, queue_message_count(Chan, Q)),
+
+    ok = rabbit_ct_broker_helpers:rpc(Config, 0, ?MODULE, hot_load, []),
+    ?assert(is_blocked(Config, 0)),
+
+    ok = unblock(Config, 0),
+    {ok, Result} = consume(Chan, Q, [100, 500]),
+    ?assertEqual([100, 500], Result),
+
+    delete_exchange(Chan, Ex),
+    #'queue.delete_ok'{} = amqp_channel:call(Chan, #'queue.delete'{queue = Q}),
+    rabbit_ct_client_helpers:close_channel(Chan),
+    ok.
+
+%% Runs on the broker node: loads the module again, and clears the flag as
+%% a first hot load from v3.13.0 leaves it.
+hot_load() ->
+    S = rabbit_delayed_message,
+    _ = sys:replace_state(S, fun(St) -> erase(routing_blocked), St end),
+    {module, S} = c:l(S),
     ok.
 
 block(Config, Node) ->

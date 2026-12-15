@@ -156,8 +156,7 @@ While routing is blocked on a node:
 
  * every `x-delayed-message` exchange keeps accepting and storing delayed
    messages on that node, but routes none of them when their delay expires:
-   they stay stored, and still count in `messages_delayed` and in the
-   Prometheus metrics
+   they stay stored, and still count in `messages_delayed`
  * messages published **without** a delay are routed as usual: the publishing
    channel routes them, so publishers learn about a missing route through
    publisher confirms or the `mandatory` flag
@@ -174,9 +173,27 @@ example `/var/lib/rabbitmq/mnesia/rabbit@hostname-delayed-message-exchange/routi
 Creating the file by hand while a node is down makes it start blocked. It is kept
 outside the data directory because on RabbitMQ 3.13, enabling the `khepri_db`
 feature flag deletes most of the data directory's content. The file is not
-removed when the plugin is disabled or the node is reset.
+removed when the plugin is disabled or the node is reset. Later versions of the
+plugin use the same file, so a node blocked here stays blocked after an upgrade
+to RabbitMQ 4.2 with a plugin version that has the block (v4.2.8 or later).
 
 Nodes running a plugin version without this feature ignore the block.
+
+### Loading the Block on a Running Node
+
+A node running v3.13.0 of the plugin can get the block without a restart, by
+hot loading the `rabbit_delayed_message` module built from this version. Copy
+`ebin/rabbit_delayed_message.beam` over the one in the expanded plugin, in
+`<data dir>-plugins-expand/rabbitmq_delayed_message_exchange-*/ebin/`, then:
+
+``` bash
+rabbitmqctl eval 'c:l(rabbit_delayed_message).'
+```
+
+The running server picks up the new code with its next message, and needs no
+state conversion. The expanded plugin is recreated from the plugin archive when
+the node starts, so replace the archive too: a node that restarts with v3.13.0
+ignores the block.
 
 ## Performance Impact ##
 
